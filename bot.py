@@ -1,4 +1,3 @@
-import os
 import logging
 from telegram import Update
 from telegram.ext import (
@@ -8,7 +7,7 @@ from telegram.ext import (
 from config import Config
 from rate_limiter import RateLimiter
 from admin import AdminManager
-import anthropic
+import google.generativeai as genai
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -16,9 +15,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-claude = anthropic.Anthropic(api_key=Config.ANTHROPIC_API_KEY)
+genai.configure(api_key=Config.GEMINI_API_KEY)
+gemini_model = genai.GenerativeModel(
+    model_name=Config.MODEL,
+    system_instruction=Config.SYSTEM_PROMPT
+)
 rate_limiter = RateLimiter()
 admin = AdminManager()
+# Gemini history format: [{"role": "user"|"model", "parts": ["text"]}]
 conversations: dict[int, list] = {}
 
 
@@ -40,8 +44,7 @@ def admin_only(func):
 
 # ── Message handler ────────────────────────────────────────────────────────────
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    user_id = user.id
+    user_id = update.effective_user.id
     text = update.message.text
 
     if admin.is_paused and user_id not in Config.ADMIN_IDS:
@@ -68,35 +71,37 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     history = get_history(user_id)
-    history.append({"role": "user", "content": text})
-    if len(history) > Config.MAX_HISTORY:
-        conversations[user_id] = history[-Config.MAX_HISTORY:]
+    # Trim history before adding new message
+    if len(history) >= Config.MAX_HISTORY:
+        conversations[user_id] = history[-(Config.MAX_HISTORY - 1):]
         history = conversations[user_id]
 
     try:
         await update.message.chat.send_action("typing")
-        response = claude.messages.create(
-            model=Config.MODEL,
-            max_tokens=Config.MAX_TOKENS,
-            system=Config.SYSTEM_PROMPT,
-            messages=history,
-        )
-        reply = response.content[0].text
+        # Start chat with existing history, send new message
+        chat = gemini_model.start_chat(history=history)
+        response = chat.send_message(text)
+        reply = response.text
+
+        # Save both turns to history
+        history.append({"role": "user", "parts": [text]})
+        history.append({"role": "model", "parts": [reply]})
         rate_limiter.record_request(user_id)
-        history.append({"role": "assistant", "content": reply})
         await update.message.reply_text(reply)
 
-    except anthropic.RateLimitError:
-        await update.message.reply_text("⚠️ API rate limit hit. Please wait a moment.")
-    except anthropic.APIError as e:
-        logger.error(f"Anthropic API error: {e}")
-        await update.message.reply_text("❌ Something went wrong. Please try again.")
+    except Exception as e:
+        err = str(e).lower()
+        if "quota" in err or "rate" in err or "429" in err:
+            await update.message.reply_text("⚠️ API rate limit hit. Please wait a moment.")
+        else:
+            logger.error(f"Gemini API error: {e}")
+            await update.message.reply_text("❌ Something went wrong. Please try again.")
 
 
 # ── User commands ──────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 Hello! I'm an AI assistant powered by Claude.\n\n"
+        "👋 Hello! I'm an AI assistant powered by Gemini.\n\n"
         "Just send me a message to chat!\n\n"
         "Commands:\n"
         "/reset — Clear your conversation history\n"
@@ -139,6 +144,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Active users: {s['active_users']}\n"
         f"• Per-user limit: {Config.USER_DAILY_LIMIT} msg/day\n"
         f"• Cooldown: {Config.USER_COOLDOWN_SECONDS}s\n"
+        f"• Model: {Config.MODEL}\n"
         f"• Bot paused: {'Yes ⏸' if admin.is_paused else 'No ▶️'}\n"
         f"• Banned users: {admin.banned_count()}\n\n"
         f"🏆 Top users today:\n{top_lines}"
@@ -165,67 +171,44 @@ async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @admin_only
 async def cmd_setuserlimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Change per-user daily message limit live."""
     if not context.args:
-        await update.message.reply_text(
-            f"Usage: /setuserlimit <number>\n"
-            f"Current: {Config.USER_DAILY_LIMIT} msg/user/day"
-        )
+        await update.message.reply_text(f"Usage: /setuserlimit <number>\nCurrent: {Config.USER_DAILY_LIMIT} msg/user/day")
         return
     try:
-        new = int(context.args[0])
-        if new < 1:
-            raise ValueError
-        Config.USER_DAILY_LIMIT = new
-        await update.message.reply_text(f"✅ Per-user daily limit → {new} messages/day")
+        Config.USER_DAILY_LIMIT = int(context.args[0])
+        await update.message.reply_text(f"✅ Per-user daily limit → {Config.USER_DAILY_LIMIT} messages/day")
     except ValueError:
-        await update.message.reply_text("❌ Provide a positive number. E.g. /setuserlimit 30")
+        await update.message.reply_text("❌ Provide a positive number.")
 
 @admin_only
 async def cmd_setgloballimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Change global daily request limit live."""
     if not context.args:
-        await update.message.reply_text(
-            f"Usage: /setgloballimit <number>\n"
-            f"Current: {Config.GLOBAL_DAILY_LIMIT} total requests/day"
-        )
+        await update.message.reply_text(f"Usage: /setgloballimit <number>\nCurrent: {Config.GLOBAL_DAILY_LIMIT} total/day")
         return
     try:
-        new = int(context.args[0])
-        if new < 1:
-            raise ValueError
-        Config.GLOBAL_DAILY_LIMIT = new
-        await update.message.reply_text(f"✅ Global daily limit → {new} total requests/day")
+        Config.GLOBAL_DAILY_LIMIT = int(context.args[0])
+        await update.message.reply_text(f"✅ Global daily limit → {Config.GLOBAL_DAILY_LIMIT} total requests/day")
     except ValueError:
-        await update.message.reply_text("❌ Provide a positive number. E.g. /setgloballimit 200")
+        await update.message.reply_text("❌ Provide a positive number.")
 
 @admin_only
 async def cmd_setcooldown(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Change per-message cooldown live."""
     if not context.args:
-        await update.message.reply_text(
-            f"Usage: /setcooldown <seconds>\n"
-            f"Current: {Config.USER_COOLDOWN_SECONDS}s between messages"
-        )
+        await update.message.reply_text(f"Usage: /setcooldown <seconds>\nCurrent: {Config.USER_COOLDOWN_SECONDS}s")
         return
     try:
-        new = int(context.args[0])
-        if new < 0:
-            raise ValueError
-        Config.USER_COOLDOWN_SECONDS = new
-        await update.message.reply_text(f"✅ Cooldown → {new}s between messages")
+        Config.USER_COOLDOWN_SECONDS = int(context.args[0])
+        await update.message.reply_text(f"✅ Cooldown → {Config.USER_COOLDOWN_SECONDS}s between messages")
     except ValueError:
-        await update.message.reply_text("❌ Provide a non-negative number. E.g. /setcooldown 5")
+        await update.message.reply_text("❌ Provide a non-negative number.")
 
 @admin_only
 async def cmd_resetlimits(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Reset all counters (clears today's usage for everyone)."""
     rate_limiter.reset_all()
     await update.message.reply_text("🔄 All usage counters reset.")
 
 @admin_only
 async def cmd_resetuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Reset one user's usage counter."""
     if not context.args:
         await update.message.reply_text("Usage: /resetuser <user_id>")
         return
@@ -256,9 +239,9 @@ async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "── Bot control ──\n"
         "/pause — Pause bot for all users\n"
         "/resume — Resume bot\n"
-        "/stats — Full usage stats + top users\n"
+        "/stats — Usage stats + top users\n"
         "/broadcast <msg> — Message all users\n\n"
-        "── Rate limits (live, no restart needed) ──\n"
+        "── Rate limits (live, no restart) ──\n"
         "/setuserlimit <n> — Daily msg limit per user\n"
         "/setgloballimit <n> — Total daily limit (all users)\n"
         "/setcooldown <s> — Seconds between messages\n"
@@ -294,7 +277,7 @@ def main():
 
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("Bot started.")
+    logger.info("Bot started with Gemini.")
     app.run_polling()
 
 
