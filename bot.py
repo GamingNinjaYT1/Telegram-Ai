@@ -1,4 +1,5 @@
 import logging
+import asyncio
 from telegram import Update
 from telegram.ext import (
     ApplicationBuilder, MessageHandler, CommandHandler,
@@ -7,7 +8,8 @@ from telegram.ext import (
 from config import Config
 from rate_limiter import RateLimiter
 from admin import AdminManager
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -15,14 +17,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-genai.configure(api_key=Config.GEMINI_API_KEY)
-gemini_model = genai.GenerativeModel(
-    model_name=Config.MODEL,
-    system_instruction=Config.SYSTEM_PROMPT
-)
+client = genai.Client(api_key=Config.GEMINI_API_KEY)
 rate_limiter = RateLimiter()
 admin = AdminManager()
-# Gemini history format: [{"role": "user"|"model", "parts": ["text"]}]
+# history: {user_id: [{"role": "user"|"model", "parts": [{"text": "..."}]}]}
 conversations: dict[int, list] = {}
 
 
@@ -32,7 +30,6 @@ def get_history(user_id: int) -> list:
     return conversations[user_id]
 
 
-# ── Admin decorator ────────────────────────────────────────────────────────────
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_user.id not in Config.ADMIN_IDS:
@@ -48,7 +45,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
 
     if admin.is_paused and user_id not in Config.ADMIN_IDS:
-        await update.message.reply_text("⚠️ The bot is currently paused for maintenance. Please try again later.")
+        await update.message.reply_text("⚠️ The bot is currently paused. Please try again later.")
         return
 
     if admin.is_banned(user_id):
@@ -56,8 +53,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if rate_limiter.global_limit_reached():
-        await update.message.reply_text("🔴 The bot has reached its daily usage limit. Please try again tomorrow.")
-        logger.warning(f"Global daily limit reached ({Config.GLOBAL_DAILY_LIMIT})")
+        await update.message.reply_text("🔴 Daily usage limit reached. Try again tomorrow.")
         return
 
     allowed, wait = rate_limiter.check_user(user_id)
@@ -65,36 +61,55 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if wait > 0:
             await update.message.reply_text(f"⏳ Please wait {wait}s before sending another message.")
         else:
-            await update.message.reply_text(
-                f"📵 You've reached your daily limit of {Config.USER_DAILY_LIMIT} messages. Try again tomorrow!"
-            )
+            await update.message.reply_text(f"📵 Daily limit of {Config.USER_DAILY_LIMIT} messages reached. Try tomorrow!")
         return
 
     history = get_history(user_id)
-    # Trim history before adding new message
     if len(history) >= Config.MAX_HISTORY:
         conversations[user_id] = history[-(Config.MAX_HISTORY - 1):]
         history = conversations[user_id]
 
+    # Build contents for this request (history + new message)
+    contents = history + [types.Content(role="user", parts=[types.Part(text=text)])]
+
     try:
         await update.message.chat.send_action("typing")
-        # Start chat with existing history, send new message
-        chat = gemini_model.start_chat(history=history)
-        response = chat.send_message(text)
-        reply = response.text
 
-        # Save both turns to history
-        history.append({"role": "user", "parts": [text]})
-        history.append({"role": "model", "parts": [reply]})
-        rate_limiter.record_request(user_id)
-        await update.message.reply_text(reply)
+        reply = None
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=Config.MODEL,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=Config.SYSTEM_PROMPT,
+                        max_output_tokens=1024,
+                    )
+                )
+                reply = response.text
+                break
+            except Exception as e:
+                err = str(e).lower()
+                if ("quota" in err or "rate" in err or "429" in err) and attempt < 2:
+                    wait_time = 5 * (attempt + 1)
+                    logger.warning(f"Rate limit, retrying in {wait_time}s...")
+                    await asyncio.sleep(wait_time)
+                    await update.message.chat.send_action("typing")
+                else:
+                    raise
+
+        if reply:
+            history.append(types.Content(role="user", parts=[types.Part(text=text)]))
+            history.append(types.Content(role="model", parts=[types.Part(text=reply)]))
+            rate_limiter.record_request(user_id)
+            await update.message.reply_text(reply)
 
     except Exception as e:
         err = str(e).lower()
         if "quota" in err or "rate" in err or "429" in err:
-            await update.message.reply_text("⚠️ API rate limit hit. Please wait a moment.")
+            await update.message.reply_text("⚠️ Gemini is busy. Please wait a minute and try again.")
         else:
-            logger.error(f"Gemini API error: {e}")
+            logger.error(f"Gemini error: {e}")
             await update.message.reply_text("❌ Something went wrong. Please try again.")
 
 
@@ -103,8 +118,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 Hello! I'm an AI assistant powered by Gemini.\n\n"
         "Just send me a message to chat!\n\n"
-        "Commands:\n"
-        "/reset — Clear your conversation history\n"
+        "/reset — Clear conversation history\n"
         "/usage — See your daily usage stats"
     )
 
@@ -125,7 +139,7 @@ async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin.pause()
-    await update.message.reply_text("⏸ Bot PAUSED. Users see maintenance message.")
+    await update.message.reply_text("⏸ Bot PAUSED.")
 
 @admin_only
 async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -145,9 +159,9 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Per-user limit: {Config.USER_DAILY_LIMIT} msg/day\n"
         f"• Cooldown: {Config.USER_COOLDOWN_SECONDS}s\n"
         f"• Model: {Config.MODEL}\n"
-        f"• Bot paused: {'Yes ⏸' if admin.is_paused else 'No ▶️'}\n"
+        f"• Paused: {'Yes ⏸' if admin.is_paused else 'No ▶️'}\n"
         f"• Banned users: {admin.banned_count()}\n\n"
-        f"🏆 Top users today:\n{top_lines}"
+        f"🏆 Top users:\n{top_lines}"
     )
 
 @admin_only
@@ -172,49 +186,39 @@ async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def cmd_setuserlimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text(f"Usage: /setuserlimit <number>\nCurrent: {Config.USER_DAILY_LIMIT} msg/user/day")
+        await update.message.reply_text(f"Usage: /setuserlimit <n>\nCurrent: {Config.USER_DAILY_LIMIT}/day")
         return
-    try:
-        Config.USER_DAILY_LIMIT = int(context.args[0])
-        await update.message.reply_text(f"✅ Per-user daily limit → {Config.USER_DAILY_LIMIT} messages/day")
-    except ValueError:
-        await update.message.reply_text("❌ Provide a positive number.")
+    Config.USER_DAILY_LIMIT = int(context.args[0])
+    await update.message.reply_text(f"✅ Per-user limit → {Config.USER_DAILY_LIMIT}/day")
 
 @admin_only
 async def cmd_setgloballimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text(f"Usage: /setgloballimit <number>\nCurrent: {Config.GLOBAL_DAILY_LIMIT} total/day")
+        await update.message.reply_text(f"Usage: /setgloballimit <n>\nCurrent: {Config.GLOBAL_DAILY_LIMIT}/day")
         return
-    try:
-        Config.GLOBAL_DAILY_LIMIT = int(context.args[0])
-        await update.message.reply_text(f"✅ Global daily limit → {Config.GLOBAL_DAILY_LIMIT} total requests/day")
-    except ValueError:
-        await update.message.reply_text("❌ Provide a positive number.")
+    Config.GLOBAL_DAILY_LIMIT = int(context.args[0])
+    await update.message.reply_text(f"✅ Global limit → {Config.GLOBAL_DAILY_LIMIT}/day")
 
 @admin_only
 async def cmd_setcooldown(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text(f"Usage: /setcooldown <seconds>\nCurrent: {Config.USER_COOLDOWN_SECONDS}s")
         return
-    try:
-        Config.USER_COOLDOWN_SECONDS = int(context.args[0])
-        await update.message.reply_text(f"✅ Cooldown → {Config.USER_COOLDOWN_SECONDS}s between messages")
-    except ValueError:
-        await update.message.reply_text("❌ Provide a non-negative number.")
+    Config.USER_COOLDOWN_SECONDS = int(context.args[0])
+    await update.message.reply_text(f"✅ Cooldown → {Config.USER_COOLDOWN_SECONDS}s")
 
 @admin_only
 async def cmd_resetlimits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rate_limiter.reset_all()
-    await update.message.reply_text("🔄 All usage counters reset.")
+    await update.message.reply_text("🔄 All counters reset.")
 
 @admin_only
 async def cmd_resetuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Usage: /resetuser <user_id>")
         return
-    uid = int(context.args[0])
-    rate_limiter.reset_user(uid)
-    await update.message.reply_text(f"🔄 Usage counter reset for user {uid}.")
+    rate_limiter.reset_user(int(context.args[0]))
+    await update.message.reply_text(f"🔄 Counter reset for user {context.args[0]}.")
 
 @admin_only
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -222,35 +226,33 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: /broadcast <message>")
         return
     msg = " ".join(context.args)
-    uids = rate_limiter.all_user_ids()
     sent = 0
-    for uid in uids:
+    for uid in rate_limiter.all_user_ids():
         try:
             await context.bot.send_message(chat_id=uid, text=f"📢 {msg}")
             sent += 1
         except Exception:
             pass
-    await update.message.reply_text(f"✅ Broadcast sent to {sent} users.")
+    await update.message.reply_text(f"✅ Sent to {sent} users.")
 
 @admin_only
 async def cmd_adminhelp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🛠 Admin Commands\n\n"
         "── Bot control ──\n"
-        "/pause — Pause bot for all users\n"
+        "/pause — Pause bot\n"
         "/resume — Resume bot\n"
-        "/stats — Usage stats + top users\n"
+        "/stats — Usage stats\n"
         "/broadcast <msg> — Message all users\n\n"
-        "── Rate limits (live, no restart) ──\n"
-        "/setuserlimit <n> — Daily msg limit per user\n"
-        "/setgloballimit <n> — Total daily limit (all users)\n"
+        "── Rate limits (live) ──\n"
+        "/setuserlimit <n> — Daily limit per user\n"
+        "/setgloballimit <n> — Total daily limit\n"
         "/setcooldown <s> — Seconds between messages\n"
-        "/resetlimits — Reset all counters to zero\n"
-        "/resetuser <id> — Reset one user's counter\n\n"
-        "── User management ──\n"
-        "/ban <user_id> — Ban a user\n"
-        "/unban <user_id> — Unban a user\n\n"
-        "/adminhelp — This menu"
+        "/resetlimits — Reset all counters\n"
+        "/resetuser <id> — Reset one user\n\n"
+        "── Users ──\n"
+        "/ban <id> — Ban user\n"
+        "/unban <id> — Unban user"
     )
 
 
@@ -261,7 +263,6 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("usage", cmd_usage))
-
     app.add_handler(CommandHandler("pause", cmd_pause))
     app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(CommandHandler("stats", cmd_stats))
@@ -274,10 +275,9 @@ def main():
     app.add_handler(CommandHandler("resetuser", cmd_resetuser))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("adminhelp", cmd_adminhelp))
-
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("Bot started with Gemini.")
+    logger.info("Bot started with Gemini (google-genai).")
     app.run_polling()
 
 
