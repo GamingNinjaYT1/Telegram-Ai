@@ -8,7 +8,7 @@ class Config:
     ADMIN_IDS: set[int] = {7140576750}
 
     # ── Gemini settings ────────────────────────────────────────────────────────
-    MODEL: str = "gemini-2.0-flash"   # Fast and free-tier friendly
+    MODEL: str = "gemini-1.5-flash"   # Fast and free-tier friendly
     SYSTEM_PROMPT: str = os.environ.get(
         "SYSTEM_PROMPT",
         "You are a helpful, friendly AI assistant. Keep answers concise."
