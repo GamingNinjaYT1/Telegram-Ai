@@ -2,23 +2,22 @@ import os
 
 
 class Config:
-    # ── Credentials (set these as Railway env vars, never hardcode) ────────────
+    # ── Credentials ────────────────────────────────────────────────────────────
     TELEGRAM_TOKEN: str = os.environ["TELEGRAM_TOKEN"]
-    ANTHROPIC_API_KEY: str = os.environ["ANTHROPIC_API_KEY"]
-    ADMIN_IDS: set[int] = {7140576750}  # Your Telegram user ID
+    GEMINI_API_KEY: str = os.environ["GEMINI_API_KEY"]
+    ADMIN_IDS: set[int] = {7140576750}
 
-    # ── Claude settings ────────────────────────────────────────────────────────
-    MODEL: str = "claude-haiku-4-5-20251001"
-    MAX_TOKENS: int = 1024
+    # ── Gemini settings ────────────────────────────────────────────────────────
+    MODEL: str = "gemini-2.0-flash"   # Fast and free-tier friendly
     SYSTEM_PROMPT: str = os.environ.get(
         "SYSTEM_PROMPT",
         "You are a helpful, friendly AI assistant. Keep answers concise."
     )
 
     # ── Rate limits (all changeable live via admin commands) ───────────────────
-    USER_DAILY_LIMIT: int = 50        # max messages per user per day
-    USER_COOLDOWN_SECONDS: int = 3    # seconds between messages
-    GLOBAL_DAILY_LIMIT: int = 500     # max total requests across all users per day
+    USER_DAILY_LIMIT: int = 50
+    USER_COOLDOWN_SECONDS: int = 3
+    GLOBAL_DAILY_LIMIT: int = 500
 
     # ── Conversation memory ────────────────────────────────────────────────────
-    MAX_HISTORY: int = 20
+    MAX_HISTORY: int = 20   # pairs of messages kept per user
