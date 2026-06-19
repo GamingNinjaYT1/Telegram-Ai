@@ -8,8 +8,7 @@ from telegram.ext import (
 from config import Config
 from rate_limiter import RateLimiter
 from admin import AdminManager
-from google import genai
-from google.genai import types
+from groq import Groq
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -17,10 +16,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-client = genai.Client(api_key=Config.GEMINI_API_KEY)
+groq_client = Groq(api_key=Config.GROQ_API_KEY)
 rate_limiter = RateLimiter()
 admin = AdminManager()
-# history: {user_id: [{"role": "user"|"model", "parts": [{"text": "..."}]}]}
 conversations: dict[int, list] = {}
 
 
@@ -69,8 +67,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conversations[user_id] = history[-(Config.MAX_HISTORY - 1):]
         history = conversations[user_id]
 
-    # Build contents for this request (history + new message)
-    contents = history + [types.Content(role="user", parts=[types.Part(text=text)])]
+    # Build messages with system prompt
+    messages = [{"role": "system", "content": Config.SYSTEM_PROMPT}] + history + [{"role": "user", "content": text}]
 
     try:
         await update.message.chat.send_action("typing")
@@ -78,19 +76,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply = None
         for attempt in range(3):
             try:
-                response = client.models.generate_content(
+                response = groq_client.chat.completions.create(
                     model=Config.MODEL,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=Config.SYSTEM_PROMPT,
-                        max_output_tokens=1024,
-                    )
+                    messages=messages,
+                    max_tokens=1024,
                 )
-                reply = response.text
+                reply = response.choices[0].message.content
                 break
             except Exception as e:
                 err = str(e).lower()
-                if ("quota" in err or "rate" in err or "429" in err) and attempt < 2:
+                if ("rate" in err or "429" in err or "limit" in err) and attempt < 2:
                     wait_time = 5 * (attempt + 1)
                     logger.warning(f"Rate limit, retrying in {wait_time}s...")
                     await asyncio.sleep(wait_time)
@@ -99,24 +94,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     raise
 
         if reply:
-            history.append(types.Content(role="user", parts=[types.Part(text=text)]))
-            history.append(types.Content(role="model", parts=[types.Part(text=reply)]))
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": reply})
             rate_limiter.record_request(user_id)
             await update.message.reply_text(reply)
 
     except Exception as e:
         err = str(e).lower()
-        if "quota" in err or "rate" in err or "429" in err:
-            await update.message.reply_text("⚠️ Gemini is busy. Please wait a minute and try again.")
+        if "rate" in err or "429" in err or "limit" in err:
+            await update.message.reply_text("⚠️ Too many requests. Please wait a minute and try again.")
         else:
-            logger.error(f"Gemini error: {e}")
+            logger.error(f"Groq error: {e}")
             await update.message.reply_text("❌ Something went wrong. Please try again.")
 
 
 # ── User commands ──────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 Hello! I'm an AI assistant powered by Gemini.\n\n"
+        "👋 Hello! I'm an AI assistant powered by Llama 3.\n\n"
         "Just send me a message to chat!\n\n"
         "/reset — Clear conversation history\n"
         "/usage — See your daily usage stats"
@@ -277,7 +272,7 @@ def main():
     app.add_handler(CommandHandler("adminhelp", cmd_adminhelp))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    logger.info("Bot started with Gemini (google-genai).")
+    logger.info("Bot started with Groq (Llama 3).")
     app.run_polling()
 
 
